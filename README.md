@@ -7,6 +7,105 @@ and a pinned auto-memory directory.
 A profile is a directory `~/.claude-profiles/<name>/` that holds **symlinks only**, so it is cheap
 to create, local to each host, and never contains secrets or copies of your files.
 
+## At a glance
+
+The catalogs a profile links to (MCP configs, env files, skills, memory) can live in a synced
+folder (Syncthing, Dropbox, a git repo…), so every machine sees the same ones. Profiles
+themselves are per host: create each one on the machine where Claude will run.
+
+| Profile entry | Links to | Effect at launch |
+| --- | --- | --- |
+| `workdir` | a project directory | Claude starts there (else: the current dir) |
+| `CLAUDE.md` | extra instructions | loaded on top of the project's own |
+| `memory` | a memory directory | one memory for the profile, whatever the start dir |
+| `mcp/<srv>.json` | an MCP config in the catalog | one link = one MCP server |
+| `env/<name>.env` | an env file in the catalog | `op run` resolves its `op://` refs for Claude's own shell |
+| `.claude/skills/<n>` | a local skill or a fetched git repo | skill available to Claude |
+
+### Daily use
+
+Everything after the profile name goes to `claude` untouched, so `--continue`, `--resume` and
+`-p` work as usual.
+
+| Task | Command |
+| --- | --- |
+| Menu: pick a profile, then run / edit | `cprof` |
+| List profiles / show one | `cprof list` · `cprof show monitoring` |
+| Start a session | `cprof run monitoring` |
+| Resume the last session | `cprof run monitoring --continue` |
+| Pick a session to resume | `cprof run monitoring --resume` |
+| One-shot question | `cprof run monitoring -p "why is the backup alert firing?"` |
+| Show the command without running it | `cprof run -n monitoring` |
+
+**Resume pitfall:** Claude Code stores sessions per start directory. A profile without `workdir`
+starts in the current directory, so `--continue` only finds sessions started from that same
+directory. Launch it from the same place, or pin one with `cprof dir monitoring <dir>`. Memory is
+not affected: it is pinned by `memory`, whatever the start directory.
+
+### Recipe: a web app project
+
+```sh
+cprof new webapp --dir ~/src/webapp --mem vault --mcp context7 --mcp playwright --skill global
+cprof run webapp
+```
+
+- `--dir`: the project; its own `CLAUDE.md` and `.claude/` load as usual.
+- `--mem vault`: creates `$CPROF_MEMORY_ROOT/webapp` and pins the profile's memory there.
+- Passing any `--mcp`/`--skill` skips the pickers; with none, cprof asks with fzf.
+
+### Recipe: an Ansible repository on a server
+
+```sh
+cprof new infra --dir /srv/ansible --mem vault --mcp context7 --skill global --skill infra
+cd /srv/ansible && cprof run infra
+```
+
+- `cd` first when a tool like mise or direnv sets the environment (virtualenv, vault password
+  file…) on entering the directory: Claude inherits the environment of the shell that started it.
+- On a headless host, load the 1Password service account token first (see
+  [1Password without the desktop app](#1password-without-the-desktop-app-headless-hosts)).
+
+### Editing a profile
+
+Every change creates or removes a link; cprof never deletes a real file. Without `+`/`-`
+operations, `mcp`, `env` and `skill` open an fzf picker with the current state preselected.
+
+| Task | Command |
+| --- | --- |
+| Add / remove MCP servers | `cprof mcp monitoring +grafana -context7` |
+| Add / remove env files (`op://` refs) | `cprof env monitoring +alerts` |
+| Add / remove skills | `cprof skill monitoring +oncall -global` |
+| Skill from a fetched repo | `cprof skill monitoring +owner/repo:name` |
+| Fetch a GitHub skills repo and pick | `cprof skill monitoring +gh:owner/repo` |
+| Set / show / unset the working dir | `cprof dir monitoring <dir>` · `cprof dir monitoring` · `cprof dir monitoring --unset` |
+| Profile instructions | `cprof md monitoring <file>` |
+| Pin memory | `cprof mem monitoring vault` |
+| Delete a profile (links only) | `cprof rm monitoring` |
+
+### Growing the catalog
+
+1. MCP server: write `$CPROF_MCP_DIR/<name>.json` (`mcpServers` format). Put secrets as `op://`
+   refs in `env` and wrap the command in `op run --no-masking --`, so they never sit in the file
+   or on a command line. Pin the package version.
+2. Env file: `$CPROF_MCP_DIR/<name>.env`, `KEY=op://…` lines only.
+3. Skill: `$CPROF_SKILLS_DIR/<name>.md` with `name` and a quoted `description` in its YAML
+   frontmatter, or `cprof fetch gh:owner/repo`.
+4. Then `cprof mcp|env|skill <profile> +<name>`.
+
+### Troubleshooting
+
+Start with `cprof doctor`: it checks tools, dangling links, skill frontmatter, env files and, on
+Linux, the 1Password token.
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `1Password token not loaded in the kernel keyring` | reboot or new headless host | load the token into the keyring |
+| `no account found for filter` from `op` | `op` started without a token or desktop app | load the token, relaunch through cprof |
+| MCP server shows failed in `/mcp` | missing token, package download, or secret not in 1Password | `cprof run -n <p>`, then run its command by hand |
+| `dangling … link, skipped` | catalog file renamed or deleted | `cprof mcp\|skill <p> -<name>`, re-add the new one |
+| Skill not offered by Claude | no `name`/`description` frontmatter | fix the frontmatter (`cprof doctor` lists it) |
+| `--continue` finds no session | started from another directory | launch from the same directory, or set a workdir |
+
 ## Requirements
 
 - Python 3.9+ (standard library only)
