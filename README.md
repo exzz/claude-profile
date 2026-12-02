@@ -91,6 +91,28 @@ Env files are meant to hold [1Password secret references](https://developer.1pas
 like secrets (`TOKEN`, `SECRET`, `PASSW`, `API_KEY`, `CREDENTIAL`) but are not `op://` references,
 and keys defined in more than one linked file.
 
+### 1Password without the desktop app (headless hosts)
+
+On a machine with the 1Password desktop app, `op` authenticates through the app. On a remote Linux
+host with only the `op` CLI, `op` needs a [service account](https://developer.1password.com/docs/service-accounts/)
+token in `OP_SERVICE_ACCOUNT_TOKEN`. cprof reads it from the Linux kernel keyring (user keyring,
+key type `user`, description `op_token`), where it can be kept in memory only:
+
+```sh
+printf '%s' "$token" | keyctl padd user op_token @u   # needs keyutils
+```
+
+When a profile uses `op` (linked env files, or MCP configs whose `command` is `op`) and
+`OP_SERVICE_ACCOUNT_TOKEN` is not already set, cprof puts the keyring token in the environment of
+the launch, so both `op run` (env files) and the MCP servers Claude starts through `op run` can use it.
+A shell wrapper around `op` is not enough: cprof and Claude run the `op` binary directly.
+Without `keyctl` (macOS), nothing changes. If the token is not loaded, `cprof run` refuses to start a profile
+with env files, warns for `op`-based MCP servers, and `cprof doctor` reports it.
+
+Note: the token is then in Claude's environment, so its shell can use `op` with the service account's
+rights. That is not new exposure, since any process of the same user can read the user keyring anyway,
+but limit the service account to the vault(s) Claude needs.
+
 ## Configuration
 
 Catalog locations can be overridden with environment variables:
@@ -102,6 +124,7 @@ Catalog locations can be overridden with environment variables:
 | `CPROF_SKILLS_DIR`  | `~/obsidian/Vault/Skills`               | local skills                      |
 | `CPROF_REPOS`       | `~/.local/share/cprof/repos`            | fetched skill repositories        |
 | `CPROF_MEMORY_ROOT` | `~/obsidian/Vault/Memory`               | base for `--mem vault`            |
+| `CPROF_OP_KEY`      | `op_token`                              | kernel keyring key holding the 1Password token |
 
 ## Shell completion
 

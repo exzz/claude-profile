@@ -42,6 +42,11 @@ NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 SECRET_KEY_RE = re.compile(r"TOKEN|SECRET|PASSW|API_?KEY|CREDENTIAL", re.I)
 ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
 
+# 1Password service account token in the Linux kernel keyring (user keyring, key type "user"),
+# as stored by op-token.fish. Used when no 1Password desktop app is there to back `op`.
+OP_TOKEN_VAR = "OP_SERVICE_ACCOUNT_TOKEN"
+OP_KEY_NAME = os.environ.get("CPROF_OP_KEY", "op_token")
+
 # Link sets: profile subdir -> file suffix. Both catalogs live in MCP_DIR (DotFiles .config/mcp).
 KINDS = {"mcp": ".json", "env": ".env"}
 LABEL = {"mcp": "MCP server", "env": "env file"}
@@ -66,6 +71,34 @@ def env_vars(path):
 
 class Error(Exception):
     pass
+
+
+# --------------------------------------------------------------------------- 1Password token
+
+
+def op_key_id():
+    """Keyring id of the 1Password token, or None (no keyctl, e.g. macOS, or token not loaded)."""
+    if not shutil.which("keyctl"):
+        return None
+    r = subprocess.run(["keyctl", "search", "@u", "user", OP_KEY_NAME], capture_output=True, text=True)
+    return (r.stdout.strip() or None) if r.returncode == 0 else None
+
+
+def op_token():
+    key = op_key_id()
+    if not key:
+        return None
+    r = subprocess.run(["keyctl", "pipe", key], capture_output=True, text=True)
+    return (r.stdout.strip() or None) if r.returncode == 0 else None
+
+
+def mcp_uses_op(cfg):
+    """True when a linked MCP config starts a server through `op` (op run …)."""
+    try:
+        servers = json.loads(Path(cfg).read_text()).get("mcpServers", {})
+    except (OSError, ValueError, AttributeError):
+        return False
+    return any(isinstance(s, dict) and Path(str(s.get("command", ""))).name == "op" for s in servers.values())
 
 
 def tilde(p):
@@ -627,11 +660,51 @@ def cmd_doctor(_a):
                     print(f"{n}: {key} set in env/{seen[key]} and env/{f.name}: env/{f.name} wins")
                     bad += 1
                 seen[key] = f.name
+        users = op_users(p)
+        if users and sys.platform.startswith("linux") and not os.environ.get(OP_TOKEN_VAR):
+            if not shutil.which("keyctl"):
+                print(f"{n}: needs op ({', '.join(users)}) but keyctl is missing (apt install keyutils)")
+                bad += 1
+            elif not op_key_id():
+                print(f"{n}: needs op ({', '.join(users)}): 1Password token not loaded (op-token-load)")
+                bad += 1
     print("ok" if not bad else f"{bad} problem(s)")
     return 1 if bad else 0
 
 
-def build_command(p, claude_args):
+def op_users(p, cfgs=None, envs=None):
+    """What in a profile runs `op`: linked env files and MCP servers started through `op run`."""
+    cfgs = p.files("mcp") if cfgs is None else cfgs
+    envs = p.files("env") if envs is None else envs
+    return [f"env/{f.name}" for f in envs] + [f"mcp/{f.name}" for f in cfgs if mcp_uses_op(f)]
+
+
+def inject_op_token(p, env, users, dry=False):
+    """Without the 1Password desktop app (remote Linux hosts), `op` needs OP_SERVICE_ACCOUNT_TOKEN.
+    The fish `op` wrapper only helps interactive use: cprof execs `op run` itself and Claude spawns the
+    MCP servers' `op run`, so the token is read from the kernel keyring and put in the launch env.
+    Returns a note for the dry run."""
+    if not users or env.get(OP_TOKEN_VAR):
+        return None
+    if not shutil.which("keyctl"):
+        return None  # macOS: op talks to the 1Password app
+    if dry:
+        if op_key_id():
+            return f"# {OP_TOKEN_VAR} from the kernel keyring ({OP_KEY_NAME})"
+        tok = None
+    else:
+        tok = op_token()
+    if tok:
+        env[OP_TOKEN_VAR] = tok
+        return None
+    msg = f"{p.name}: 1Password token not loaded in the kernel keyring (op-token-load), needed by {', '.join(users)}"
+    if any(u.startswith("env/") for u in users):
+        raise Error(msg)  # op run would fail right away
+    warn(msg + ": those MCP servers will fail")
+    return None
+
+
+def build_command(p, claude_args, dry=False):
     cmd = ["claude", *claude_args, "--add-dir", str(p.path)]  # claude args first: --add-dir/--mcp-config are variadic
     cfgs = p.files("mcp")
     if cfgs:
@@ -654,15 +727,16 @@ def build_command(p, claude_args):
         settings = json.dumps({"autoMemoryDirectory": str(p.memory.resolve())})
         i = cmd.index("claude") + 1 + len(claude_args)
         cmd[i:i] = ["--settings", settings]
+    note = inject_op_token(p, env, op_users(p, cfgs, envs), dry)
     wd = p.workdir.resolve() if p.workdir.exists() else Path.cwd()
-    return cmd, env, wd
+    return cmd, env, wd, note
 
 
 def cmd_run(name, claude_args, dry=False):
     p = Profile.get(name)
-    cmd, env, wd = build_command(p, claude_args)
+    cmd, env, wd, note = build_command(p, claude_args, dry)
     if dry:
-        print(f"cd {tilde(wd)}\n" + shlex.join(cmd))
+        print(*filter(None, [note, f"cd {tilde(wd)}", shlex.join(cmd)]), sep="\n")
         return
     os.chdir(wd)
     os.execvpe(cmd[0], cmd, env)
