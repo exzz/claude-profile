@@ -1,0 +1,813 @@
+#!/usr/bin/env python3
+"""cprof - Claude Code profiles.
+
+A profile is ~/.claude-profiles/<name>/, local to each host, holding links only:
+
+    workdir                     -> directory to start Claude in (optional; else the current dir)
+    CLAUDE.md                   -> extra instructions for the profile (optional)
+    memory                      -> auto-memory directory, e.g. ~/obsidian/Vault/Memory/<name> (optional;
+                                   else Claude's default: one memory per start directory)
+    mcp/<server>.json          -> MCP configs in DotFiles (one link = one enabled server)
+    env/<name>.env              -> op run env files in DotFiles (op:// refs; all passed, alphabetical, last wins)
+    .claude/skills/<n>/SKILL.md -> local skill file (Obsidian Skills/<n>.md)
+    .claude/skills/<n>          -> skill directory (fetched git repo, or local dir skill)
+
+Usage: cprof -h. Without arguments: interactive menu (fzf).
+"""
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HOME = Path.home()
+
+
+def _env_path(var, default):
+    return Path(os.environ.get(var, str(default))).expanduser()
+
+
+PROFILES = _env_path("CPROF_HOME", HOME / ".claude-profiles")
+MCP_DIR = _env_path("CPROF_MCP_DIR", HOME / "obsidian/Vault/DotFiles/.config/mcp")
+SKILLS_DIR = _env_path("CPROF_SKILLS_DIR", HOME / "obsidian/Vault/Skills")
+REPOS = _env_path("CPROF_REPOS", HOME / ".local/share/cprof/repos")
+MEMORY_ROOT = _env_path("CPROF_MEMORY_ROOT", HOME / "obsidian/Vault/Memory")
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+SECRET_KEY_RE = re.compile(r"TOKEN|SECRET|PASSW|API_?KEY|CREDENTIAL", re.I)
+ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
+
+# Link sets: profile subdir -> file suffix. Both catalogs live in MCP_DIR (DotFiles .config/mcp).
+KINDS = {"mcp": ".json", "env": ".env"}
+LABEL = {"mcp": "MCP server", "env": "env file"}
+
+
+def available(kind):
+    return sorted(p.stem for p in MCP_DIR.glob(f"*{KINDS[kind]}")) if MCP_DIR.is_dir() else []
+
+
+def env_vars(path):
+    """KEY -> value of an env file (comments and blank lines ignored)."""
+    out = {}
+    try:
+        for ln in Path(path).read_text().splitlines():
+            m = ENV_LINE_RE.match(ln)
+            if m and not ln.lstrip().startswith("#"):
+                out[m.group(1)] = m.group(2).strip().strip("\"'")
+    except OSError:
+        pass
+    return out
+
+
+class Error(Exception):
+    pass
+
+
+def tilde(p):
+    s = str(p)
+    h = str(HOME)
+    return "~" + s[len(h):] if s == h or s.startswith(h + "/") else s
+
+
+def warn(msg):
+    print(f"cprof: {msg}", file=sys.stderr)
+
+
+def link(target, dest):
+    """Create (or replace) the symlink dest -> target (absolute)."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_symlink():
+        dest.unlink()
+    elif dest.exists():
+        raise Error(f"{tilde(dest)} exists and is not a link, not touching it")
+    dest.symlink_to(Path(target).expanduser().absolute())
+
+
+def unlink(dest):
+    if dest.is_symlink():
+        dest.unlink()
+    elif dest.exists():
+        raise Error(f"{tilde(dest)} is not a link, not removing it")
+
+
+# --------------------------------------------------------------------------- skills catalog
+
+
+def frontmatter(md):
+    """Return the YAML frontmatter of a SKILL.md as a dict (flat keys only), or None."""
+    try:
+        lines = Path(md).read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    if not lines or lines[0].strip() != "---":
+        return None
+    meta = {}
+    for line in lines[1:]:
+        if line.strip() == "---":
+            return meta
+        m = re.match(r"^([A-Za-z_-]+):\s*(.*)$", line)
+        if m:
+            meta[m.group(1)] = m.group(2).strip().strip("\"'")
+    return None
+
+
+def skill_ok(md):
+    meta = frontmatter(md)
+    return bool(meta and meta.get("name") and meta.get("description"))
+
+
+def local_skills():
+    """name -> path: Skills/<n>.md files and Skills/<n>/SKILL.md directories."""
+    out = {}
+    if SKILLS_DIR.is_dir():
+        for p in sorted(SKILLS_DIR.iterdir()):
+            if p.is_file() and p.suffix == ".md":
+                out[p.stem] = p
+            elif p.is_dir() and (p / "SKILL.md").is_file():
+                out[p.name] = p
+    return out
+
+
+def repo_skills(repo):
+    """Skill directories (holding a SKILL.md) inside a fetched repo."""
+    found = []
+    for md in sorted(repo.rglob("SKILL.md")):
+        if ".git" not in md.relative_to(repo).parts:
+            found.append(md.parent)
+    return found
+
+
+def repos():
+    return sorted(p for p in REPOS.glob("*/*") if (p / ".git").exists()) if REPOS.is_dir() else []
+
+
+def external_skills():
+    """'owner/repo:name' -> skill dir, for every fetched repo."""
+    out = {}
+    for repo in repos():
+        rid = f"{repo.parent.name}/{repo.name}"
+        for d in repo_skills(repo):
+            out[f"{rid}:{d.name}"] = d
+    return out
+
+
+def skill_md(path):
+    return path / "SKILL.md" if path.is_dir() else path
+
+
+def describe(path):
+    meta = frontmatter(skill_md(path)) or {}
+    d = meta.get("description", "(no frontmatter: Claude Code skips it)")
+    return d if len(d) <= 90 else d[:87] + "..."
+
+
+# --------------------------------------------------------------------------- git sources
+
+
+def parse_source(src):
+    """gh:owner/repo[/sub], https://github.com/owner/repo[/tree/<branch>/sub], or any git URL.
+
+    Returns (url, repo_dir, branch, subpath)."""
+    branch, sub = None, ""
+    m = re.match(r"^gh:([^/]+)/([^/]+)(?:/(.*))?$", src)
+    if not m:
+        m2 = re.match(r"^https://github\.com/([^/]+)/([^/]+?)(?:\.git)?(?:/tree/([^/]+)(?:/(.*))?)?/?$", src)
+        if m2:
+            owner, name, branch, sub = m2.group(1), m2.group(2), m2.group(3), m2.group(4) or ""
+            return f"https://github.com/{owner}/{name}.git", REPOS / owner / name, branch, sub
+    if m:
+        owner, name, sub = m.group(1), m.group(2), m.group(3) or ""
+        return f"https://github.com/{owner}/{name}.git", REPOS / owner / name, None, sub
+    if re.match(r"^(https?://|git@|ssh://)", src):
+        parts = [x for x in re.split(r"[/:]", src.removesuffix(".git")) if x]
+        if len(parts) >= 2:
+            return src, REPOS / parts[-2] / parts[-1], None, ""
+    raise Error(f"unknown skill source {src!r} (use gh:owner/repo[/path] or a git URL)")
+
+
+def fetch(src):
+    url, repo, branch, sub = parse_source(src)
+    if (repo / ".git").exists():
+        print(f"cprof: {tilde(repo)} already fetched (cprof update to pull)", flush=True)
+    else:
+        repo.parent.mkdir(parents=True, exist_ok=True)
+        cmd = ["git", "clone", "--quiet", "--depth", "1", *(["--branch", branch] if branch else []), url, str(repo)]
+        print(f"cprof: cloning {url} -> {tilde(repo)}", flush=True)
+        if subprocess.run(cmd).returncode != 0:
+            raise Error(f"git clone failed for {url}")
+    base = repo / sub if sub else repo
+    if not base.exists():
+        raise Error(f"{sub!r} not found in {tilde(repo)}")
+    return repo, base
+
+
+# --------------------------------------------------------------------------- profiles
+
+
+class Profile:
+    def __init__(self, name):
+        if not NAME_RE.match(name):
+            raise Error(f"invalid profile name {name!r}")
+        self.name = name
+        self.path = PROFILES / name
+        self.skills_dir = self.path / ".claude" / "skills"
+        self.workdir = self.path / "workdir"
+        self.claude_md = self.path / "CLAUDE.md"
+        self.memory = self.path / "memory"
+        self.legacy_env = self.path / "secret.env"  # old single-slot layout, see doctor
+
+    @classmethod
+    def get(cls, name):
+        p = cls(name)
+        if not p.path.is_dir():
+            raise Error(f"no profile {name!r} (cprof list)")
+        return p
+
+    def create(self):
+        if self.path.exists():
+            raise Error(f"profile {self.name!r} already exists")
+        for kind in KINDS:
+            (self.path / kind).mkdir(parents=True)
+        self.skills_dir.mkdir(parents=True)
+
+    # link sets (mcp/*.json, env/*.env) ------------------------------------
+    def items(self, kind):
+        d = self.path / kind
+        return sorted(p.stem for p in d.glob(f"*{KINDS[kind]}")) if d.is_dir() else []
+
+    def files(self, kind):
+        """Existing linked files of a set, alphabetical; dangling links are skipped with a warning."""
+        out = []
+        for name in self.items(kind):
+            p = self.path / kind / f"{name}{KINDS[kind]}"
+            if p.exists():
+                out.append(p)
+            else:
+                warn(f"{self.name}: dangling {LABEL[kind]} link {tilde(p)} -> {os.readlink(p)}, skipped")
+        return out
+
+    def enable(self, kind, name):
+        src = MCP_DIR / f"{name}{KINDS[kind]}"
+        if not src.is_file():
+            raise Error(f"no {LABEL[kind]} {tilde(src)} (available: {', '.join(available(kind)) or 'none'})")
+        link(src, self.path / kind / src.name)
+
+    def disable(self, kind, name):
+        dest = self.path / kind / f"{name}{KINDS[kind]}"
+        if not dest.is_symlink() and not dest.exists():
+            raise Error(f"{LABEL[kind]} {name!r} is not enabled in {self.name}")
+        unlink(dest)
+
+    # skills ---------------------------------------------------------------
+    def skills(self):
+        """name -> (target, kind) for each skill entry."""
+        out = {}
+        if not self.skills_dir.is_dir():
+            return out
+        for e in sorted(self.skills_dir.iterdir()):
+            if e.is_symlink():
+                target = Path(os.readlink(e))
+            elif (e / "SKILL.md").is_symlink():
+                target = Path(os.readlink(e / "SKILL.md"))
+            else:
+                target = e
+            out[e.name] = (target, skill_kind(target))
+        return out
+
+    def skill_add(self, name, path):
+        entry = self.skills_dir / name
+        if entry.exists() or entry.is_symlink():
+            self.skill_remove(name)
+        if path.is_file():  # single .md file -> <name>/SKILL.md link
+            if not skill_ok(path):
+                warn(f"{tilde(path)} has no name/description frontmatter: Claude Code will skip it")
+            link(path, entry / "SKILL.md")
+        else:
+            if not skill_ok(path / "SKILL.md"):
+                warn(f"{tilde(path / 'SKILL.md')} has no name/description frontmatter: Claude Code will skip it")
+            link(path, entry)
+
+    def skill_remove(self, name):
+        entry = self.skills_dir / name
+        if entry.is_symlink():
+            entry.unlink()
+        elif entry.is_dir():
+            inside = list(entry.iterdir())
+            if any(not x.is_symlink() for x in inside):
+                raise Error(f"{tilde(entry)} holds real files, not removing it")
+            for x in inside:
+                x.unlink()
+            entry.rmdir()
+        else:
+            raise Error(f"skill {name!r} is not in {self.name}")
+
+    # optional links -------------------------------------------------------
+    @staticmethod
+    def target(dest):
+        if dest.is_symlink():
+            return Path(os.readlink(dest))
+        return dest if dest.exists() else None
+
+
+def skill_kind(target):
+    t = str(Path(target).expanduser())
+    if t.startswith(str(SKILLS_DIR) + "/"):
+        return "local"
+    if t.startswith(str(REPOS) + "/"):
+        rel = Path(t).relative_to(REPOS).parts
+        return f"{rel[0]}/{rel[1]}" if len(rel) >= 2 else "external"
+    return "other"
+
+
+def profile_names():
+    return sorted(p.name for p in PROFILES.iterdir() if p.is_dir() and NAME_RE.match(p.name)) if PROFILES.is_dir() else []
+
+
+def resolve_skill(spec):
+    """'name' or 'owner/repo:name' -> (name, path) from the catalogs."""
+    loc, ext = local_skills(), external_skills()
+    if ":" in spec:
+        if spec in ext:
+            return spec.split(":", 1)[1], ext[spec]
+        raise Error(f"no fetched skill {spec!r}")
+    if spec in loc:
+        return spec, loc[spec]
+    hits = [k for k in ext if k.split(":", 1)[1] == spec]
+    if len(hits) == 1:
+        return spec, ext[hits[0]]
+    if hits:
+        raise Error(f"{spec!r} is ambiguous: {', '.join(hits)}")
+    raise Error(f"no skill {spec!r} (local: {tilde(SKILLS_DIR)}, fetched: cprof fetch)")
+
+
+# --------------------------------------------------------------------------- fzf
+
+
+def fzf(lines, header, multi=False, preselect=()):
+    """Return the chosen first-column values; None when cancelled. An empty multi selection
+    is allowed (Enter with nothing selected = none)."""
+    if not shutil.which("fzf"):
+        raise Error("fzf not found (needed for the interactive pickers)")
+    args = ["fzf", "--height=~60%", "--layout=reverse", "--border", "--delimiter=\t",
+            "--tabstop=24", f"--header={header}", "--no-sort"]
+    if multi:
+        args += ["--multi", "--marker=● ", "--header-first",
+                 "--bind=enter:transform:[ \"$FZF_SELECT_COUNT\" -eq 0 ] && echo 'print(__none__)+accept' || echo accept"]
+        idx = [i for i, ln in enumerate(lines) if ln.split("\t", 1)[0] in set(preselect)]
+        if idx:
+            args.append("--bind=load:" + "+".join(f"pos({i + 1})+select" for i in idx) + "+first")
+    env = dict(os.environ, SHELL="/bin/sh")
+    r = subprocess.run(args, input="\n".join(lines), stdout=subprocess.PIPE, text=True, env=env)
+    if r.returncode == 130 or (r.returncode != 0 and not r.stdout):
+        return None
+    out = [ln.split("\t", 1)[0] for ln in r.stdout.splitlines() if ln]
+    if out and out[0] == "__none__":
+        return []
+    return out
+
+
+def fzf_one(lines, header):
+    r = fzf(lines, header)
+    return r[0] if r else None
+
+
+def pick_set(p, kind):
+    lines = []
+    for s in available(kind):
+        f = MCP_DIR / f"{s}{KINDS[kind]}"
+        info = ", ".join(env_vars(f)) if kind == "env" else tilde(f)
+        lines.append(f"{s}\t{info}")
+    if not lines:
+        raise Error(f"no {LABEL[kind]} in {tilde(MCP_DIR)}")
+    sel = fzf(lines, f"{p.name}: {LABEL[kind]}s (tab toggles, enter applies)", multi=True, preselect=p.items(kind))
+    if sel is None:
+        return
+    cur = set(p.items(kind))
+    for s in sorted(set(sel) - cur):
+        p.enable(kind, s)
+        print(f"+ {kind} {s}")
+    for s in sorted(cur - set(sel)):
+        p.disable(kind, s)
+        print(f"- {kind} {s}")
+
+
+def pick_skills(p, only=None):
+    """Multi-select over local + fetched skills (or over `only`: list of (id, path))."""
+    current = p.skills()
+    if only is None:
+        cat = [(n, path, "local") for n, path in local_skills().items()]
+        cat += [(sid, path, sid.split(":", 1)[0]) for sid, path in external_skills().items()]
+    else:
+        cat = [(sid, path, sid.split(":", 1)[0]) for sid, path in only]
+    if not cat:
+        raise Error("no skill available (local skills dir empty, nothing fetched)")
+    pre, lines = [], []
+    for sid, path, kind in cat:
+        name = sid.split(":", 1)[-1]
+        if name in current and Path(current[name][0]).expanduser() == path:
+            pre.append(sid)
+        lines.append(f"{sid}\t{kind:<22} {describe(path)}")
+    sel = fzf(lines, f"{p.name}: skills (tab toggles, enter applies)", multi=True, preselect=pre)
+    if sel is None:
+        return
+    by_id = {sid: path for sid, path, _ in cat}
+    wanted = {sid.split(":", 1)[-1]: by_id[sid] for sid in sel}
+    # only entries shown as selected can be removed; skills linked from elsewhere stay untouched
+    for name in sorted({s.split(":", 1)[-1] for s in pre} - set(wanted)):
+        p.skill_remove(name)
+        print(f"- skill {name}")
+    for name, path in sorted(wanted.items()):
+        if name not in current or Path(current[name][0]).expanduser() != path:
+            p.skill_add(name, path)
+            print(f"+ skill {name}")
+
+
+# --------------------------------------------------------------------------- commands
+
+
+def cmd_list(_a):
+    names = profile_names()
+    if not names:
+        print(f"no profile in {tilde(PROFILES)} (cprof new <name>)")
+        return
+    for n in names:
+        p = Profile(n)
+        wd = Profile.target(p.workdir)
+        extras = "".join(f"  +{x}" for x, f in (("md", p.claude_md), ("mem", p.memory)) if f.exists() or f.is_symlink())
+        print(f"{n:<14} dir={tilde(wd) if wd else '-':<28} mcp={','.join(p.items('mcp')) or '-'}  "
+              f"env={','.join(p.items('env')) or '-'}  skills={len(p.skills())}{extras}")
+
+
+def cmd_show(a):
+    p = Profile.get(a.profile)
+    print(f"{p.name}  ({tilde(p.path)})")
+    for label, dest in (("workdir", p.workdir), ("CLAUDE.md", p.claude_md), ("memory", p.memory)):
+        t = Profile.target(dest)
+        state = "-" if t is None else tilde(t) + ("" if dest.exists() else "  [DANGLING]")
+        print(f"  {label:<10} {state}")
+    print(f"  {'mcp':<10} {', '.join(p.items('mcp')) or '-'}")
+    print(f"  {'env':<10} {'-' if not p.items('env') else ''}")
+    for f in p.files("env"):
+        print(f"    {f.stem:<22} {', '.join(env_vars(f)) or '(empty)'}")
+    sk = p.skills()
+    print(f"  {'skills':<10} {'-' if not sk else ''}")
+    for name, (target, kind) in sk.items():
+        ok = Path(target).expanduser().exists()
+        print(f"    {name:<22} {kind:<20} {tilde(target)}{'' if ok else '  [DANGLING]'}")
+
+
+def cmd_new(a):
+    p = Profile(a.profile)
+    p.create()
+    print(f"created {tilde(p.path)}")
+    if a.dir:
+        set_link(p, p.workdir, a.dir, want_dir=True)
+    if a.md:
+        set_link(p, p.claude_md, a.md)
+    if a.mem:
+        set_link(p, p.memory, MEMORY_ROOT / p.name if str(a.mem) == "vault" else a.mem, want_dir=True, create=True)
+    for s in a.mcp or []:
+        p.enable("mcp", s)
+    for s in a.env or []:
+        p.enable("env", s)
+    for s in a.skill or []:
+        p.skill_add(*resolve_skill(s))
+    if not (a.mcp or a.env or a.skill) and sys.stdin.isatty() and shutil.which("fzf"):
+        for kind in KINDS:
+            if available(kind):
+                pick_set(p, kind)
+        if local_skills() or external_skills():
+            pick_skills(p)
+
+
+def set_link(p, dest, value, want_dir=False, create=False):
+    t = Path(value).expanduser().absolute()
+    if create and not t.exists():
+        t.mkdir(parents=True)
+        print(f"created {tilde(t)}")
+    if want_dir and not t.is_dir():
+        raise Error(f"{tilde(t)} is not a directory")
+    if not want_dir and not t.is_file():
+        raise Error(f"{tilde(t)} is not a file")
+    link(t, dest)
+    print(f"{p.name}: {dest.name} -> {tilde(t)}")
+
+
+def cmd_optlink(a, attr, want_dir):
+    p = Profile.get(a.profile)
+    dest = getattr(p, attr)
+    if a.unset:
+        unlink(dest)
+        print(f"{p.name}: {dest.name} removed")
+    elif a.value:
+        value = MEMORY_ROOT / p.name if attr == "memory" and a.value == "vault" else a.value
+        set_link(p, dest, value, want_dir, create=attr == "memory")
+    else:
+        t = Profile.target(dest)
+        print(tilde(t) if t else "-")
+
+
+def cmd_rm(a):
+    p = Profile.get(a.profile)
+    real = [x for x in p.path.rglob("*") if not x.is_symlink() and x.is_file()]
+    if real:
+        raise Error("not a links-only profile, remove by hand: " + ", ".join(tilde(x) for x in real))
+    if not a.yes:
+        if input(f"delete profile {p.name} ({tilde(p.path)}, links only)? [y/N] ").strip().lower() != "y":
+            return
+    for x in sorted(p.path.rglob("*"), key=lambda x: len(x.parts), reverse=True):
+        x.unlink() if x.is_symlink() or x.is_file() else x.rmdir()
+    p.path.rmdir()
+    print(f"deleted {p.name}")
+
+
+def cmd_set(a, kind):
+    p = Profile.get(a.profile)
+    if not a.ops:
+        if sys.stdin.isatty():
+            return pick_set(p, kind)
+        print(" ".join(p.items(kind)))
+        return
+    for op in a.ops:
+        if op.startswith("-"):
+            p.disable(kind, op[1:])
+            print(f"- {kind} {op[1:]}")
+        else:
+            p.enable(kind, op.removeprefix("+"))
+            print(f"+ {kind} {op.removeprefix('+')}")
+
+
+def cmd_skill(a):
+    p = Profile.get(a.profile)
+    if not a.ops:
+        if sys.stdin.isatty():
+            return pick_skills(p)
+        print(" ".join(p.skills()))
+        return
+    for op in a.ops:
+        if op.startswith("-"):
+            p.skill_remove(op[1:])
+            print(f"- skill {op[1:]}")
+            continue
+        spec = op.removeprefix("+")
+        if spec.startswith(("gh:", "https://", "git@", "ssh://")):
+            repo, base = fetch(spec)
+            found = [base] if (base / "SKILL.md").is_file() else repo_skills(base)
+            if not found:
+                raise Error(f"no SKILL.md under {tilde(base)}")
+            rid = f"{repo.parent.name}/{repo.name}"
+            if len(found) == 1:
+                p.skill_add(found[0].name, found[0])
+                print(f"+ skill {found[0].name} ({rid})")
+            elif sys.stdin.isatty():
+                pick_skills(p, only=[(f"{rid}:{d.name}", d) for d in found])
+            else:
+                raise Error(f"{len(found)} skills in {spec}, name one: " + ", ".join(d.name for d in found))
+        else:
+            name, path = resolve_skill(spec)
+            p.skill_add(name, path)
+            print(f"+ skill {name}")
+
+
+def cmd_fetch(a):
+    repo, base = fetch(a.source)
+    for d in repo_skills(base):
+        print(f"  {repo.parent.name}/{repo.name}:{d.name:<24} {describe(d)}")
+
+
+def cmd_update(_a):
+    for repo in repos():
+        print(f"== {repo.parent.name}/{repo.name}")
+        subprocess.run(["git", "-C", str(repo), "pull", "--ff-only", "--quiet"])
+
+
+def cmd_skills(_a):
+    for n, path in local_skills().items():
+        print(f"{n:<36} local   {describe(path)}")
+    for sid, path in external_skills().items():
+        print(f"{sid:<36} fetched {describe(path)}")
+
+
+def cmd_doctor(_a):
+    bad = 0
+    for tool in ("claude", "op", "fzf", "git"):
+        if not shutil.which(tool):
+            print(f"missing tool: {tool}")
+            bad += 1
+    for d in (MCP_DIR, SKILLS_DIR):
+        if not d.is_dir():
+            print(f"missing dir: {tilde(d)}")
+            bad += 1
+    for n in profile_names():
+        p = Profile(n)
+        for x in p.path.rglob("*"):
+            if x.is_symlink() and not x.exists():
+                print(f"{n}: dangling link {tilde(x)} -> {os.readlink(x)}")
+                bad += 1
+        for name, (target, _kind) in p.skills().items():
+            md = skill_md(Path(target).expanduser())
+            if md.exists() and not skill_ok(md):
+                print(f"{n}: skill {name}: {tilde(md)} lacks name/description frontmatter (skipped by Claude Code)")
+                bad += 1
+        if p.legacy_env.exists() or p.legacy_env.is_symlink():
+            print(f"{n}: {tilde(p.legacy_env)} is ignored (old layout): cprof env {n} +<name>, then remove it")
+            bad += 1
+        seen = {}
+        for f in p.files("env"):
+            for key, val in env_vars(f).items():
+                if SECRET_KEY_RE.search(key) and not val.startswith("op://"):
+                    print(f"{n}: {tilde(f)}: {key} is not an op:// reference")
+                    bad += 1
+                if key in seen:
+                    print(f"{n}: {key} set in env/{seen[key]} and env/{f.name}: env/{f.name} wins")
+                    bad += 1
+                seen[key] = f.name
+    print("ok" if not bad else f"{bad} problem(s)")
+    return 1 if bad else 0
+
+
+def build_command(p, claude_args):
+    cmd = ["claude", *claude_args, "--add-dir", str(p.path)]  # claude args first: --add-dir/--mcp-config are variadic
+    cfgs = p.files("mcp")
+    if cfgs:
+        cmd += ["--mcp-config", *map(str, cfgs)]
+    env = dict(os.environ, CPROF_PROFILE=p.name)
+    if p.claude_md.exists():
+        env["CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"] = "1"
+    if p.legacy_env.exists() or p.legacy_env.is_symlink():
+        warn(f"{p.name}: secret.env is ignored (old layout), see cprof doctor")
+    envs = p.files("env")
+    if envs:
+        # one --env-file per linked file, alphabetical: on a duplicate key the last file wins.
+        # --no-masking: masking pipes stdout and Claude's TUI loses its TTY
+        cmd = ["op", "run", "--no-masking", *[x for f in envs for x in ("--env-file", str(f))], "--", *cmd]
+    for link_ in (p.workdir, p.memory):
+        if link_.is_symlink() and not link_.exists():
+            raise Error(f"{p.name}: {link_.name} {os.readlink(link_)} does not exist")
+    if p.memory.exists():
+        # pins auto memory to one folder, whatever the start directory
+        settings = json.dumps({"autoMemoryDirectory": str(p.memory.resolve())})
+        i = cmd.index("claude") + 1 + len(claude_args)
+        cmd[i:i] = ["--settings", settings]
+    wd = p.workdir.resolve() if p.workdir.exists() else Path.cwd()
+    return cmd, env, wd
+
+
+def cmd_run(name, claude_args, dry=False):
+    p = Profile.get(name)
+    cmd, env, wd = build_command(p, claude_args)
+    if dry:
+        print(f"cd {tilde(wd)}\n" + shlex.join(cmd))
+        return
+    os.chdir(wd)
+    os.execvpe(cmd[0], cmd, env)
+
+
+def interactive():
+    while True:
+        names = profile_names()
+        lines = []
+        for n in names:
+            p = Profile(n)
+            wd = Profile.target(p.workdir)
+            lines.append(f"{n}\t{tilde(wd) if wd else '(current dir)':<30} mcp: {','.join(p.items('mcp')) or '-'}  "
+                         f"env: {','.join(p.items('env')) or '-'}  skills: {','.join(p.skills()) or '-'}")
+        lines.append("+new\tcreate a profile")
+        choice = fzf_one(lines, "profile: enter = actions, esc = quit")
+        if choice is None:
+            return
+        if choice == "+new":
+            name = input("profile name: ").strip()
+            if not name:
+                continue
+            d = input("working directory (empty = current dir at launch): ").strip()
+            m = input(f"memory dir (empty = per start dir, 'vault' = {tilde(MEMORY_ROOT / name)}): ").strip()
+            cmd_new(argparse.Namespace(profile=name, dir=d or None, md=None, mcp=None, env=None, skill=None,
+                                       mem=(MEMORY_ROOT / name) if m == "vault" else (m or None)))
+            choice = name
+        if profile_menu(Profile.get(choice)) == "run":
+            return
+
+
+def profile_menu(p):
+    actions = [("run", "launch Claude Code with this profile"), ("mcp", "enable/disable MCP servers"),
+               ("skills", "add/remove skills (local + fetched)"), ("fetch", "fetch skills from a git repo"),
+               ("env", "enable/disable env files (op:// refs for op run)"), ("dir", "set/unset the working directory"),
+               ("md", "set/unset the profile CLAUDE.md"),
+               ("mem", "set/unset the memory dir ('vault' = ~/obsidian/Vault/Memory/<name>)"), ("show", "show the profile"),
+               ("delete", "delete the profile (links only)"), ("back", "profile list")]
+    while True:
+        a = fzf_one([f"{k}\t{v}" for k, v in actions], f"{p.name}")
+        try:
+            if a in (None, "back"):
+                return None
+            if a == "run":
+                extra = input("extra claude args (empty = none): ").split()
+                cmd_run(p.name, extra)
+                return "run"
+            if a in KINDS:
+                pick_set(p, a)
+            elif a == "skills":
+                pick_skills(p)
+            elif a == "fetch":
+                src = input("source (gh:owner/repo[/path] or git URL): ").strip()
+                if src:
+                    cmd_skill(argparse.Namespace(profile=p.name, ops=[src]))
+            elif a in ("dir", "md", "mem"):
+                attr, want_dir = {"dir": ("workdir", True), "md": ("claude_md", False), "mem": ("memory", True)}[a]
+                cur = Profile.target(getattr(p, attr))
+                v = input(f"{a} [{tilde(cur) if cur else 'unset'}] (path, '-' to unset, empty = keep): ").strip()
+                if v == "-":
+                    cmd_optlink(argparse.Namespace(profile=p.name, unset=True, value=None), attr, want_dir)
+                elif v:
+                    cmd_optlink(argparse.Namespace(profile=p.name, unset=False, value=v), attr, want_dir)
+            elif a == "show":
+                cmd_show(argparse.Namespace(profile=p.name))
+                input("(enter)")
+            elif a == "delete":
+                cmd_rm(argparse.Namespace(profile=p.name, yes=False))
+                if not p.path.exists():
+                    return None
+        except Error as e:
+            warn(str(e))
+            input("(enter)")
+
+
+def main(argv):
+    # `run` is parsed by hand: everything after the profile name goes to claude untouched.
+    if argv[:1] == ["run"]:
+        rest = argv[1:]
+        dry = bool(rest) and rest[0] in ("-n", "--dry-run")
+        if dry:
+            rest = rest[1:]
+        if not rest:
+            raise Error("usage: cprof run [-n] <profile> [claude args...]")
+        return cmd_run(rest[0], rest[1:], dry)
+    if not argv:
+        return interactive()
+
+    ap = argparse.ArgumentParser(prog="cprof", description="Claude Code profiles (~/.claude-profiles/<name>, links only).",
+                                 epilog="cprof run [-n] <profile> [claude args...]   launch (-n: print the command)")
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="command")
+    sub.add_parser("list", aliases=["ls"], help="list profiles").set_defaults(f=cmd_list)
+    s = sub.add_parser("show", help="show a profile")
+    s.add_argument("profile")
+    s.set_defaults(f=cmd_show)
+    s = sub.add_parser("new", help="create a profile")
+    s.add_argument("profile")
+    s.add_argument("--dir", help="working directory (default: current dir at launch)")
+    s.add_argument("--md", help="CLAUDE.md to link (profile instructions)")
+    s.add_argument("--mem", help="memory dir to link ('vault' = ~/obsidian/Vault/Memory/<name>; created if missing)")
+    s.add_argument("--mcp", action="append", help="MCP server to enable (repeatable)")
+    s.add_argument("--env", action="append", help="env file to enable, e.g. ha for ha.env (repeatable)")
+    s.add_argument("--skill", action="append", help="skill to add: name or owner/repo:name (repeatable)")
+    s.set_defaults(f=cmd_new)
+    s = sub.add_parser("rm", help="delete a profile (links only)")
+    s.add_argument("profile")
+    s.add_argument("-y", "--yes", action="store_true")
+    s.set_defaults(f=cmd_rm)
+    for name, attr, want_dir, h in (("dir", "workdir", True, "show/set the working directory"),
+                                    ("md", "claude_md", False, "show/set the profile CLAUDE.md"),
+                                    ("mem", "memory", True, "show/set the auto-memory dir ('vault' = ~/obsidian/Vault/Memory/<name>)")):
+        s = sub.add_parser(name, help=h)
+        s.add_argument("profile")
+        s.add_argument("value", nargs="?")
+        s.add_argument("--unset", action="store_true")
+        s.set_defaults(f=lambda a, attr=attr, want_dir=want_dir: cmd_optlink(a, attr, want_dir))
+    for kind, h in (("mcp", "enable/disable MCP servers: +name -name (none: picker)"),
+                    ("env", "enable/disable op run env files: +name -name (none: picker)")):
+        s = sub.add_parser(kind, help=h)
+        s.add_argument("profile")
+        s.add_argument("ops", nargs=argparse.REMAINDER)
+        s.set_defaults(f=lambda a, kind=kind: cmd_set(a, kind))
+    s = sub.add_parser("skill", help="add/remove skills: +name +owner/repo:name +gh:owner/repo[/path] -name (none: picker)")
+    s.add_argument("profile")
+    s.add_argument("ops", nargs=argparse.REMAINDER)
+    s.set_defaults(f=cmd_skill)
+    sub.add_parser("skills", help="list available skills (local + fetched)").set_defaults(f=cmd_skills)
+    s = sub.add_parser("fetch", help="clone a skills repo: gh:owner/repo[/path] or git URL")
+    s.add_argument("source")
+    s.set_defaults(f=cmd_fetch)
+    sub.add_parser("update", help="git pull every fetched skills repo").set_defaults(f=cmd_update)
+    sub.add_parser("doctor", help="check tools, dangling links, skill frontmatter, env files").set_defaults(f=cmd_doctor)
+    sub.add_parser("_profiles").set_defaults(f=lambda _a: print("\n".join(profile_names())))
+    sub.add_parser("_mcps").set_defaults(f=lambda _a: print("\n".join(available("mcp"))))
+    sub.add_parser("_envs").set_defaults(f=lambda _a: print("\n".join(available("env"))))
+    sub.add_parser("_skills").set_defaults(f=lambda _a: print("\n".join([*local_skills(), *external_skills()])))
+    a = ap.parse_args(argv)
+    return a.f(a)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]) or 0)
+    except Error as e:
+        warn(str(e))
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
